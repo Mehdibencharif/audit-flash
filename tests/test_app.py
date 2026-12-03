@@ -28,6 +28,7 @@ check(len(fake.DB) == 0, "pas de ligne Supabase créée pour un visiteur qui n'a
 # 2. Ancien format de sauvegarde (avant correctif) -> reprise
 fake.DB[FID] = {"data": {
     "client_nom": "Biscuits Test", "site_nom": "Usine 1", "neq_clean": "1140007365",
+    "contact_ee_nom": "Marie Tremblay", "contact_ee_mail": "marie@exemple.com",
     "rempli_date": "2026-11-20", "priorite_roi": 8, "controle": True,
     "chaudieres": [{"Nom": "C1", "Type": "Gaz", "Rendement (%)": "82", "Micro modulation ?": "oui"}],
     "compresseur": [{"Nom": "K1", "Power (HP)": "50", "VFD?": True}],
@@ -46,17 +47,17 @@ check(ss["eq_compresseur"][0]["vfd"] is True and ss["eq_compresseur"][0]["puissa
       "compresseur migré depuis l'ancien format EN")
 
 # 3. Changement de langue : équipements conservés
-at.button(key="btn_en").click().run()
+at.segmented_control(key="seg_langue").set_value("English").run()
 check(not at.exception, "passage en anglais sans erreur")
 check(at.session_state["langue"] == "English", "langue = English")
 check(len(at.session_state["eq_chaudieres"]) == 1 and at.session_state["eq_chaudieres"][0]["nom"] == "C1",
       "chaudière conservée après changement de langue")
-at.button(key="btn_fr").click().run()
+at.segmented_control(key="seg_langue").set_value("Français").run()
 check(len(at.session_state["eq_compresseur"]) == 1, "compresseur conservé après retour en français")
 
 # 4. Génération PDF (EN) et contenu
-at.button(key="btn_en").click().run()
-gen = [b for b in at.button if b.label == "Generate PDF"][0]
+at.segmented_control(key="seg_langue").set_value("English").run()
+gen = at.button(key="btn_gen")
 gen.click().run()
 check(not at.exception and "pdf_bytes" in at.session_state, "PDF généré")
 from pypdf import PdfReader
@@ -101,18 +102,21 @@ class FakeSMTP:
     def send_message(s, m): SENT.append(m)
 smtplib.SMTP = FakeSMTP
 fake.DB[FID] = {"data": {"client_nom": "Biscuits Test", "site_nom": "Usine 1",
-    "contact_ee_mail": "client@exemple.com", "langue": "Français",
+    "contact_ee_mail": "client@exemple.com", "contact_ee_nom": "Jean Client", "langue": "Français",
     "fichiers": {"elec": ["facture 2025.pdf"]}}}
 fake.STORE[f"{FID}/elec/facture_2025.pdf"] = b"%PDF-1.4 test"
 at4 = new(FID); at4.secrets["email_password"] = "pw"; at4.run()
-[b for b in at4.button if b.label == "Générer le PDF"][0].click().run()
-[b for b in at4.button if b.label == "Soumettre le formulaire"][0].click().run()
+at4.button(key="btn_gen").click().run()
+at4.button(key="btn_submit").click().run()
 check(not at4.exception and len(SENT) == 1, f"courriel envoyé {[e.value[:200] for e in at4.exception]}")
 m = SENT[0]
 noms = [a.get_filename() for a in m.iter_attachments()]
 check("facture 2025.pdf" in noms and any(n.startswith("AuditFlash_") for n in noms),
       f"PDF + facture sauvegardée en pièces jointes {noms}")
 check(m["Cc"] == "client@exemple.com", "client en copie")
+check(any("Merci, votre formulaire a bien été transmis" in x.value for x in at4.markdown),
+      "écran de confirmation affiché")
+check(not any(b.key == "btn_submit" for b in at4.button), "formulaire masqué après soumission")
 check(fake.DB[FID].get("status") == "soumis", "statut 'soumis' enregistré")
 
 
@@ -130,6 +134,36 @@ at5.text_area(key="chatbot_input").input("C'est quoi un VFD ?").run()
 at5.button(key="btn_send").click().run()
 check(APPELS and APPELS[-1]["model"] == "openai/gpt-oss-20b", "assistant : modèle Groq actuel utilisé")
 check(any("variateur de vitesse" in m.value for m in at5.markdown), "assistant : réponse affichée")
+
+
+# 10. Saisie dans un tableau d'équipements (état de l'éditeur simulé)
+fake.DB.clear()
+at6 = new().run()
+at6.session_state["ed_pompes_0"] = {"edited_rows": {}, "deleted_rows": [],
+    "added_rows": [{"nom": "P-101", "type": "Centrifuge", "vfd": True}]}
+at6.run()
+check(not at6.exception, f"saisie équipement sans erreur {[e.value[:200] for e in at6.exception]}")
+rows = at6.session_state["eq_pompes"]
+check(len(rows) == 1 and rows[0]["nom"] == "P-101" and rows[0]["vfd"] is True, f"pompe enregistrée {rows}")
+at6.text_input(key="ville").input("Laval").run()
+at6.text_input(key="ville").input("Québec").run()
+check(len(at6.session_state["eq_pompes"]) == 1, "pas de doublon après plusieurs actions")
+at6.segmented_control(key="seg_langue").set_value("English").run()
+check(not at6.exception and at6.session_state["eq_pompes"][0]["nom"] == "P-101",
+      "pompe conservée après changement de langue")
+
+# 11. Progression : puces de section
+at7 = new().run()
+at7.text_input(key="client_nom").input("Client X").run()
+at7.text_input(key="site_nom").input("Site Y").run()
+prog = [m.value for m in at7.markdown if 'class="af-progress"' in m.value][0]
+check('class="af-step done" href="#infos"' in prog, "section 1 marquée complétée")
+check('class="af-step next" href="#contacts"' in prog, "section 2 signalée comme prochaine étape")
+
+# 12. Validation : contact EE obligatoire pour générer le PDF
+at7.button(key="btn_gen").click().run()
+check("pdf_bytes" not in at7.session_state and any("Nom du contact EE" in e.value for e in at7.error),
+      "PDF refusé sans contact EE")
 
 print("\nRÉSULTAT:", "TOUT OK" if ok else "ÉCHECS")
 sys.exit(0 if ok else 1)
