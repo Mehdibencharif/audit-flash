@@ -3,7 +3,7 @@ import streamlit as st
 from datetime import date
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-import io, re, os, json, hashlib, uuid, smtplib
+import io, re, os, json, hashlib, uuid, smtplib, html
 import pandas as pd
 from email.message import EmailMessage
 import matplotlib
@@ -12,6 +12,8 @@ import matplotlib.pyplot as plt
 import requests
 import urllib.parse
 from io import BytesIO
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ==== CONFIG ====
 st.set_page_config(
@@ -26,6 +28,11 @@ st.set_page_config(
 # ── Supabase (optionnel) ──────────────────────
 SUPABASE_OK = False
 sb = None
+SB_BUCKET = "audit-flash"
+try:
+    SB_BUCKET = st.secrets.get("SUPABASE_BUCKET", SB_BUCKET) or SB_BUCKET
+except Exception:
+    pass
 try:
     _url = st.secrets.get("SUPABASE_URL", "")
     _key = st.secrets.get("SUPABASE_KEY", "")
@@ -369,395 +376,6 @@ section[data-testid="stSidebar"] {{
 """, unsafe_allow_html=True)
 
 # ─────────────────────────────────────────────
-# HELPERS GÉNÉRIQUES
-# ─────────────────────────────────────────────
-def _one_line(s):
-    return re.sub(r"[\r\n]+", " ", (s or "").strip())
-
-def _slug(x):
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", (x or "").strip())
-
-def _val(x, suffix=""):
-    if isinstance(x, (int, float)) and not pd.isna(x):
-        return f"{x:g}{suffix}"
-    s = (str(x) if x is not None else "").strip()
-    return s + suffix if s else "n/d"
-
-def _yn(x):
-    if isinstance(x, bool): return "Oui" if x else "Non"
-    s = (str(x) if x is not None else "").strip().lower()
-    if s in {"oui","yes","y","true","vrai","1"}: return "Oui"
-    if s in {"non","no","n","false","faux","0"}: return "Non"
-    return "n/d"
-
-def _df_depuis_editor(key):
-    val = st.session_state.get(key)
-    if isinstance(val, pd.DataFrame): return val.copy()
-    if isinstance(val, dict):
-        rows = []
-        if isinstance(val.get("added_rows"), list): rows.extend(val["added_rows"])
-        if isinstance(val.get("edited_rows"), dict): rows.extend(val["edited_rows"].values())
-        return pd.DataFrame(rows)
-    if isinstance(val, list) and all(isinstance(x, dict) for x in val):
-        return pd.DataFrame(val)
-    return pd.DataFrame()
-
-def _EQ(): return st.session_state.get("_EQ", {})
-
-def _df_to_dict(key):
-    val = st.session_state.get(key)
-    if isinstance(val, pd.DataFrame): return val.to_dict("records")
-    if isinstance(val, dict):
-        rows = list(val.get("added_rows") or [])
-        ed = val.get("edited_rows")
-        if isinstance(ed, dict): rows.extend(ed.values())
-        return rows
-    if isinstance(val, list): return val
-    return []
-
-def _safe_details(fn):
-    try: return fn() if callable(fn) else fn
-    except Exception: return []
-
-# ── Détails équipements ──────────────────────
-def _chaudieres_detaille():
-    df = _df_depuis_editor("chaudieres"); t = _EQ()
-    if df.empty: return []
-    c = lambda k, d: t.get(k, d)
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(c('label_type_chaudiere','Type')))} – "
-                 f"Rend:{_val(r.get(c('label_rendement_chaudiere','Rend')),'%')} – "
-                 f"{_val(r.get(c('label_taille_chaudiere','Taille')))} – "
-                 f"Micro:{_yn(r.get(c('label_micro_modulation','Micro')))} – "
-                 f"Éco:{_yn(r.get(c('label_economiseur_chaudiere','Éco')))}")
-    return L
-
-def _frigo_detaille():
-    df = _df_depuis_editor("frigo"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – Cap:{_val(r.get(t.get('label_capacite_frigo','Cap')))} – "
-                 f"Réfrigérant:{_val(r.get(t.get('label_nom_frigorigenes','Réf')))}")
-    return L
-
-def _compresseurs_detaille():
-    df = _df_depuis_editor("compresseur"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(t.get('label_puissance_comp','HP')),' HP')} – "
-                 f"VFD:{_yn(r.get(t.get('label_variation_vitesse','VFD')))}")
-    return L
-
-def _depoussieurs_detaille():
-    df = _df_depuis_editor("depoussieur"); t = _EQ()
-    if df.empty: return []
-    hl = t.get("label_puissance_dep_hp","Puissance (HP)")
-    vl = t.get("label_vfd_dep","VFD")
-    ml = t.get("label_marque_dep","Marque")
-    for c in ["Nom", hl, vl, ml]:
-        if c not in df.columns: df[c] = ""
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip()
-        if not n: continue
-        hp = r[hl]; vfd = r[vl]; marque = r[ml]
-        hp_t = f"{hp} HP" if (pd.notna(hp) and str(hp).strip()) else "HP n/d"
-        m_t = f" – {marque}" if isinstance(marque, str) and marque.strip() else ""
-        L.append(f"{n} – {hp_t} – VFD:{_yn(vfd)}{m_t}")
-    return L
-
-def _pompes_detaille():
-    df = _df_depuis_editor("pompes"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(t.get('label_type_pompe','Type')))} – "
-                 f"{_val(r.get(t.get('label_puissance_pompe','Puissance')))} – "
-                 f"Rend:{_val(r.get(t.get('label_rendement_pompe','Rend')),'%')} – "
-                 f"VFD:{_yn(r.get(t.get('label_vitesse_variable_pompe','VFD')))}")
-    return L
-
-def _ventilation_detaille():
-    df = _df_depuis_editor("ventilation_eq"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(t.get('label_type_ventilation','Type')))} – "
-                 f"{_val(r.get(t.get('label_puissance_ventilation','Puissance')))}")
-    return L
-
-def _machines_detaille():
-    df = _df_depuis_editor("machines"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(t.get('label_puissance_machine','kW')),' kW')} – "
-                 f"Tu:{_val(r.get(t.get('label_taux_utilisation','Tu')),'%')} – "
-                 f"{_val(r.get(t.get('label_source_energie_machine','Src')))}")
-    return L
-
-def _eclairage_detaille():
-    df = _df_depuis_editor("eclairage"); t = _EQ()
-    if df.empty: return []
-    L = []
-    for _, r in df.iterrows():
-        n = str(r.get("Nom","")).strip() or "Sans nom"
-        L.append(f"{n} – {_val(r.get(t.get('label_type_eclairage','Type')))} – "
-                 f"{_val(r.get(t.get('label_puissance_totale_eclairage','kW')),' kW')} – "
-                 f"{_val(r.get(t.get('label_heures_utilisation','h/j')),'h/j')}")
-    return L
-
-# ── Supabase helpers ──────────────────────────
-def collecter_donnees():
-    d = {k: st.session_state.get(k, "") for k in [
-        "client_nom","site_nom","adresse","ville","province","code_postal","neq_clean",
-        "contact_ee_nom","contact_ee_mail","contact_ee_tel","contact_ee_ext",
-        "contact_maint_nom","contact_maint_mail","contact_maint_tel","contact_maint_ext",
-        "rempli_nom","rempli_mail","rempli_tel","rempli_ext","sign_nom","sign_mail",
-        "sauver_ges","roi_vise","investissement_prevu","autres_objectifs",
-        "autres_services","temps_fonctionnement",
-    ]}
-    d.update({k: bool(st.session_state.get(k, False)) for k in [
-        "economie_energie","gain_productivite","remplacement_equipement",
-        "controle","maintenance","ventilation_service",
-    ]})
-    d.update({k: int(st.session_state.get(k, 5)) for k in [
-        "priorite_energie","priorite_roi","priorite_ges","priorite_prod","priorite_maintenance",
-    ]})
-    d.update({k: _df_to_dict(k) for k in [
-        "chaudieres","frigo","compresseur","pompes","ventilation_eq","machines","eclairage","depoussieur",
-    ]})
-    d["rempli_date"] = str(st.session_state.get("rempli_date", ""))
-    return d
-
-def get_or_create_form_id():
-    if "form_id" in st.session_state:
-        return st.session_state["form_id"]
-    fid = st.query_params.get("form_id")
-    if fid:
-        st.session_state["form_id"] = fid
-        if SUPABASE_OK:
-            try:
-                res = sb.table("forms").select("data").eq("form_id", fid).execute()
-                if res.data:
-                    for k, v in (res.data[0].get("data") or {}).items():
-                        st.session_state[k] = v
-            except Exception:
-                pass
-        return fid
-    new_id = str(uuid.uuid4())
-    st.session_state["form_id"] = new_id
-    st.query_params["form_id"] = new_id
-    if SUPABASE_OK:
-        try:
-            sb.table("forms").upsert({
-                "form_id": new_id, "data": {}, "email_contact": "", "status": "en_cours"
-            }).execute()
-        except Exception:
-            pass
-    return new_id
-
-def save_form(form_id):
-    if not SUPABASE_OK: return False
-    data = collecter_donnees()
-    try:
-        sb.table("forms").upsert({
-            "form_id": form_id, "data": data,
-            "email_contact": data.get("contact_ee_mail",""), "status": "en_cours"
-        }).execute()
-        return True
-    except Exception:
-        return False
-
-def autosave(form_id):
-    payload = collecter_donnees()
-    digest = hashlib.md5(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
-    if st.session_state.get("_digest") != digest:
-        save_form(form_id)
-        st.session_state["_digest"] = digest
-
-form_id = get_or_create_form_id()
-
-# ── GROQ ─────────────────────────────────────
-def _groq_key():
-    key = os.getenv("GROQ_API_KEY") or os.getenv("GROQ_APIKEY")
-    try:
-        key = key or st.secrets.get("GROQ_API_KEY") or st.secrets.get("GROQ_APIKEY")
-    except Exception:
-        pass
-    return str(key).strip().strip('"').strip("'") if key else None
-
-def groq_chat(question, lang_q="fr"):
-    q = (question or "").strip()
-    if not q: return "Aucune question fournie."
-    key = _groq_key()
-    if not key: return "Clé GROQ_API_KEY manquante dans Secrets."
-    sys_msg = (
-        "Tu es un assistant concis en efficacité énergétique industrielle. "
-        f"Réponds en {'français' if lang_q=='fr' else 'English'}. Sois bref et précis."
-    )
-    try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model":"llama-3.1-8b-instant",
-                  "messages":[{"role":"system","content":sys_msg},{"role":"user","content":q}],
-                  "temperature":0.2,"max_tokens":400},
-            timeout=45
-        )
-        if r.status_code != 200: return f"Erreur Groq ({r.status_code})"
-        return (r.json()["choices"][0]["message"]["content"] or "").strip()
-    except Exception as e:
-        return f"Erreur réseau : {e}"
-
-# ─────────────────────────────────────────────
-# SIDEBAR
-# ─────────────────────────────────────────────
-lang = "fr" if st.session_state["langue"] == "Français" else "en"
-
-with st.sidebar:
-    st.markdown(f"""
-    <div style="display:flex;align-items:center;gap:10px;
-                padding-bottom:12px;border-bottom:0.5px solid {BORDER};margin-bottom:4px">
-      <div style="width:30px;height:30px;background:{P};border-radius:6px;
-                  display:flex;align-items:center;justify-content:center;
-                  font-size:13px;font-weight:600;color:#333;flex-shrink:0">AF</div>
-      <div>
-        <div style="font-size:13px;font-weight:600;color:{TEXT};line-height:1.2">Audit Flash</div>
-        <div style="font-size:11px;color:{TEXT3}">Soteck Clauger</div>
-      </div>
-    </div>""", unsafe_allow_html=True)
-
-    st.markdown(f'<div class="sb-section-label">{"Langue" if lang=="fr" else "Language"}</div>',
-                unsafe_allow_html=True)
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("Français", key="btn_fr",
-                     type="primary" if lang=="fr" else "secondary",
-                     use_container_width=True):
-            st.session_state["langue"] = "Français"; st.rerun()
-    with c2:
-        if st.button("English", key="btn_en",
-                     type="primary" if lang=="en" else "secondary",
-                     use_container_width=True):
-            st.session_state["langue"] = "English"; st.rerun()
-
-    st.markdown(f'<div class="sb-section-label" style="margin-top:8px">{"Apparence" if lang=="fr" else "Theme"}</div>',
-                unsafe_allow_html=True)
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("Clair", key="btn_clair",
-                     type="primary" if st.session_state["ui_theme"]=="Clair" else "secondary",
-                     use_container_width=True):
-            st.session_state["ui_theme"] = "Clair"; st.rerun()
-    with c2:
-        if st.button("Sombre", key="btn_sombre",
-                     type="primary" if st.session_state["ui_theme"]=="Sombre" else "secondary",
-                     use_container_width=True):
-            st.session_state["ui_theme"] = "Sombre"; st.rerun()
-
-    st.divider()
-
-    st.markdown('<div class="sb-chat">', unsafe_allow_html=True)
-    st.markdown('<div class="sb-chat-header">Assistant Audit Flash</div>', unsafe_allow_html=True)
-    q_text = st.text_area(
-        "Question",
-        key="chatbot_input",
-        placeholder="Ex : C'est quoi un VFD ?" if lang=="fr" else "E.g.: What is a VFD?",
-        height=78,
-        label_visibility="collapsed"
-    )
-    c1, c2 = st.columns([3, 1])
-    with c1:
-        if st.button("Envoyer ▶" if lang=="fr" else "Send ▶", key="btn_send", use_container_width=True):
-            if q_text.strip():
-                with st.spinner("..."):
-                    st.session_state["chatbot_response"] = groq_chat(q_text, lang)
-            else:
-                st.warning("Écrivez une question." if lang=="fr" else "Write a question.")
-    with c2:
-        if st.button("✕", key="btn_clr", help="Effacer"):
-            st.session_state["chatbot_response"] = ""
-    resp = st.session_state.get("chatbot_response", "")
-    if resp:
-        if resp.startswith(("Erreur","Clé","⚠️")):
-            st.error(resp)
-        else:
-            st.markdown(f'<div class="chat-response">{resp}</div>', unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    st.divider()
-
-    try:
-        _host  = st.context.headers.get("host", "")
-        _proto = "https" if "streamlit.app" in _host else "http"
-        _base  = f"{_proto}://{_host}".rstrip("/")
-    except Exception:
-        _base = ""
-    if not _base:
-        try: _base = st.secrets.get("PUBLIC_BASE_URL", "").rstrip("/")
-        except Exception: _base = ""
-
-    resume_url = f"{_base}?form_id={form_id}" if _base else f"?form_id={form_id}"
-    enc = urllib.parse.quote_plus(resume_url)
-    lbl_reprise = "Lien de reprise" if lang=="fr" else "Resume link"
-    lbl_copier  = "Copier le lien" if lang=="fr" else "Copy link"
-    lbl_copied  = "Copié !" if lang=="fr" else "Copied!"
-    lbl_email   = "Envoyer par courriel" if lang=="fr" else "Send by email"
-
-    st.markdown(
-        f'''<div class="sb-link">
-  <div class="sb-link-label">{lbl_reprise}</div>
-  <div class="sb-link-url">{resume_url}</div>
-</div>''', unsafe_allow_html=True)
-
-    st.components.v1.html(
-        f'''<button onclick="navigator.clipboard.writeText(\'{resume_url}\').then(()=>{{
-            this.textContent=\'{lbl_copied}\';
-            setTimeout(()=>{{this.textContent=\'{lbl_copier}\';}},2000);}});"
-            style="width:100%;padding:7px 10px;background:#cddc39;color:#1a1a1a;
-                   border:none;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;">
-            {lbl_copier}
-        </button>''', height=46)
-
-    _subj = urllib.parse.quote(
-        "Formulaire Audit Flash – Soteck Clauger" if lang=="fr"
-        else "Flash Audit Form – Soteck Clauger")
-    _body = urllib.parse.quote(
-        ("Bonjour,\n\nVoici le lien pour reprendre votre formulaire Audit Flash :\n\n"
-         + resume_url + "\n\nCordialement,\nSoteck Clauger") if lang=="fr"
-        else ("Hello,\n\nHere is the link to resume your Flash Audit form:\n\n"
-         + resume_url + "\n\nBest regards,\nSoteck Clauger"))
-    st.link_button(f"✉ {lbl_email}",
-                   f"mailto:?subject={_subj}&body={_body}",
-                   use_container_width=True)
-
-    if _base:
-        try:
-            import qrcode
-            _img = qrcode.make(resume_url)
-            _buf = BytesIO(); _img.save(_buf, "PNG"); _buf.seek(0)
-            _cap = "Scanner pour reprendre" if lang=="fr" else "Scan to resume"
-            st.image(_buf, width=110, caption=_cap)
-        except Exception:
-            pass
-    else:
-        st.caption(
-            "Ajoutez PUBLIC_BASE_URL dans Secrets pour activer le QR code." if lang=="fr"
-            else "Add PUBLIC_BASE_URL to Secrets to enable QR code.")
-
-# ─────────────────────────────────────────────
 # TRADUCTIONS
 # ─────────────────────────────────────────────
 T = {
@@ -786,7 +404,7 @@ T = {
     label_invest="Investissement prévu (montant et date)", label_autres_obj="Autres objectifs",
     tab_chaud="Chaudières", tab_frigo="Frigo", tab_comp="Compresseurs",
     tab_dep="Dépoussiéreurs", tab_pompes="Pompes", tab_vent="Ventilation",
-    tab_mach="Machines", tab_ecl="Éclairage", apercu="Aperçu :",
+    tab_mach="Machines", tab_ecl="Éclairage", apercu="Aperçu :", label_nom_eq="Nom",
     label_type_chaudiere="Type", label_rendement_chaudiere="Rendement (%)",
     label_taille_chaudiere="Taille (BHP/BTU)", label_appoint_eau="Appoint eau",
     label_micro_modulation="Micro modulation ?", label_economiseur_chaudiere="Économiseur ?",
@@ -802,7 +420,7 @@ T = {
     label_heures_utilisation="Heures/jour",
     intro_prio="Notez de 0 (pas important) à 10 (très important).",
     label_p_ener="Réduction énergétique", help_p_ener="Économies globales.",
-    label_p_roi="Retour sur investissement", help_p_roi="1 an = rapide, 10 ans = lent.",
+    label_p_roi="Retour sur investissement", help_p_roi="Importance d'un retour sur investissement rapide.",
     label_p_ges="Réduction GES", help_p_ges="Conformité et impact environnemental.",
     label_p_prod="Productivité et fiabilité", help_p_prod="Performance et disponibilité.",
     label_p_maint="Maintenance et durabilité", help_p_maint="Entretien et durée de vie.",
@@ -846,7 +464,7 @@ T = {
     label_invest="Planned investment (amount and date)", label_autres_obj="Other objectives",
     tab_chaud="Boilers", tab_frigo="Refrigeration", tab_comp="Compressors",
     tab_dep="Dust collectors", tab_pompes="Pumps", tab_vent="Ventilation",
-    tab_mach="Machines", tab_ecl="Lighting", apercu="Preview:",
+    tab_mach="Machines", tab_ecl="Lighting", apercu="Preview:", label_nom_eq="Name",
     label_type_chaudiere="Type", label_rendement_chaudiere="Efficiency (%)",
     label_taille_chaudiere="Size (BHP/BTU)", label_appoint_eau="Make-up water",
     label_micro_modulation="Micro modulation?", label_economiseur_chaudiere="Economizer?",
@@ -862,7 +480,7 @@ T = {
     label_heures_utilisation="Hours/day",
     intro_prio="Rate from 0 (not important) to 10 (very important).",
     label_p_ener="Energy reduction", help_p_ener="Overall energy savings.",
-    label_p_roi="Return on investment", help_p_roi="1 year = fast, 10 years = slow.",
+    label_p_roi="Return on investment", help_p_roi="Importance of a fast payback.",
     label_p_ges="GHG reduction", help_p_ges="Compliance and environmental impact.",
     label_p_prod="Productivity and reliability", help_p_prod="Performance and availability.",
     label_p_maint="Maintenance and durability", help_p_maint="Upkeep and equipment life.",
@@ -882,8 +500,527 @@ T = {
     ok_envoi="Form submitted successfully.",
 ),
 }
+
+# ─────────────────────────────────────────────
+# HELPERS GÉNÉRIQUES
+# ─────────────────────────────────────────────
+def _one_line(s):
+    return re.sub(r"[\r\n]+", " ", (s or "").strip())
+
+def _slug(x):
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", (x or "").strip())
+
+def _L(fr, en):
+    """Texte selon la langue active."""
+    return fr if st.session_state.get("langue", "Français") == "Français" else en
+
+def _vide(x):
+    if x is None: return True
+    try:
+        if pd.isna(x): return True
+    except (TypeError, ValueError):
+        pass
+    return isinstance(x, str) and not x.strip()
+
+def _val(x, suffix=""):
+    if _vide(x): return "n/d"
+    if isinstance(x, bool): return _yn(x)
+    if isinstance(x, (int, float)): return f"{x:g}{suffix}"
+    return str(x).strip() + suffix
+
+def _bool(x):
+    if isinstance(x, bool): return x
+    s = (str(x) if x is not None else "").strip().lower()
+    if s in {"oui","yes","y","true","vrai","1"}: return True
+    if s in {"non","no","n","false","faux","0"}: return False
+    return None
+
+def _yn(x):
+    b = _bool(x)
+    if b is None: return "n/d"
+    return _L("Oui", "Yes") if b else _L("Non", "No")
+
+def _email_ok(x):
+    return isinstance(x, str) and bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", x.strip()))
+
+# ─────────────────────────────────────────────
+# ÉQUIPEMENTS
+# Colonnes internes fixes (indépendantes de la langue) ;
+# seuls les libellés affichés sont traduits.
+# (id_colonne, clé_de_traduction, type)  type ∈ text | num | bool
+# ─────────────────────────────────────────────
+EQ_SCHEMA = {
+    "chaudieres": [
+        ("nom", "label_nom_eq", "text"),
+        ("type", "label_type_chaudiere", "text"),
+        ("rendement", "label_rendement_chaudiere", "text"),
+        ("taille", "label_taille_chaudiere", "text"),
+        ("appoint_eau", "label_appoint_eau", "text"),
+        ("micro_modulation", "label_micro_modulation", "bool"),
+        ("economiseur", "label_economiseur_chaudiere", "bool"),
+    ],
+    "frigo": [
+        ("nom", "label_nom_eq", "text"),
+        ("capacite", "label_capacite_frigo", "text"),
+        ("refrigerant", "label_nom_frigorigenes", "text"),
+    ],
+    "compresseur": [
+        ("nom", "label_nom_eq", "text"),
+        ("puissance", "label_puissance_comp", "text"),
+        ("vfd", "label_variation_vitesse", "bool"),
+    ],
+    "depoussieur": [
+        ("nom", "label_nom_eq", "text"),
+        ("puissance", "label_puissance_dep_hp", "num"),
+        ("vfd", "label_vfd_dep", "bool"),
+        ("marque", "label_marque_dep", "text"),
+    ],
+    "pompes": [
+        ("nom", "label_nom_eq", "text"),
+        ("type", "label_type_pompe", "text"),
+        ("puissance", "label_puissance_pompe", "text"),
+        ("rendement", "label_rendement_pompe", "text"),
+        ("vfd", "label_vitesse_variable_pompe", "bool"),
+    ],
+    "ventilation_eq": [
+        ("nom", "label_nom_eq", "text"),
+        ("type", "label_type_ventilation", "text"),
+        ("puissance", "label_puissance_ventilation", "text"),
+    ],
+    "machines": [
+        ("nom", "label_nom_eq", "text"),
+        ("puissance", "label_puissance_machine", "text"),
+        ("taux_utilisation", "label_taux_utilisation", "text"),
+        ("rendement", "label_rendement_machine", "text"),
+        ("source_energie", "label_source_energie_machine", "text"),
+    ],
+    "eclairage": [
+        ("nom", "label_nom_eq", "text"),
+        ("type", "label_type_eclairage", "text"),
+        ("puissance_totale", "label_puissance_totale_eclairage", "text"),
+        ("heures", "label_heures_utilisation", "text"),
+    ],
+}
+EQ_TAB = {
+    "chaudieres": "tab_chaud", "frigo": "tab_frigo", "compresseur": "tab_comp",
+    "depoussieur": "tab_dep", "pompes": "tab_pompes", "ventilation_eq": "tab_vent",
+    "machines": "tab_mach", "eclairage": "tab_ecl",
+}
+
+def _eq_df(rows, key):
+    """Liste de dicts -> DataFrame propre selon le schéma (types corrects)."""
+    schema = EQ_SCHEMA[key]
+    cols = [c for c, _, _ in schema]
+    df = pd.DataFrame(rows or [], columns=cols)
+    for c, _, kind in schema:
+        if kind == "bool":
+            df[c] = df[c].map(lambda v: bool(_bool(v))).astype(bool)
+        elif kind == "num":
+            df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+        else:
+            df[c] = df[c].map(lambda v: "" if _vide(v) else str(v)).astype(object)
+    return df
+
+def _eq_records(df, key):
+    """DataFrame -> liste de dicts JSON-compatibles, lignes vides retirées."""
+    out = []
+    for r in df.to_dict("records"):
+        rec = {}
+        for c, _, kind in EQ_SCHEMA[key]:
+            v = r.get(c)
+            if kind == "bool":
+                rec[c] = bool(_bool(v))
+            elif _vide(v):
+                rec[c] = None
+            elif kind == "num":
+                rec[c] = float(v)
+            else:
+                rec[c] = str(v).strip()
+        texte = any(rec[c] not in (None, "") for c, _, k in EQ_SCHEMA[key] if k != "bool")
+        if texte or any(rec[c] for c, _, k in EQ_SCHEMA[key] if k == "bool"):
+            out.append(rec)
+    return out
+
+def eq_rows(key):
+    return st.session_state.get(f"eq_{key}") or []
+
+def eq_details(key):
+    """Lignes de description d'un type d'équipement (PDF / courriel)."""
+    schema = EQ_SCHEMA[key]
+    L = []
+    for r in eq_rows(key):
+        nom = str(r.get("nom") or "").strip() or _L("Sans nom", "Unnamed")
+        parts = [nom]
+        for c, lk, kind in schema[1:]:
+            lbl = t[lk].rstrip(" ?").strip()
+            parts.append(f"{lbl} : {_yn(r.get(c)) if kind == 'bool' else _val(r.get(c))}")
+        L.append(" – ".join(parts))
+    return L
+
+def _migrer_ancien_eq(key, rows):
+    """Anciennes sauvegardes : colonnes nommées avec les libellés traduits (FR ou EN)."""
+    if not isinstance(rows, list): return []
+    alias = {"Nom": "nom", "Name": "nom"}
+    for c, lk, _ in EQ_SCHEMA[key]:
+        for lg in ("fr", "en"):
+            alias[T[lg][lk]] = c
+    out = []
+    for r in rows:
+        if isinstance(r, dict):
+            out.append({alias.get(k, k): v for k, v in r.items()})
+    return _eq_records(_eq_df(out, key), key)
+
+# ─────────────────────────────────────────────
+# SAUVEGARDE / REPRISE (Supabase)
+# ─────────────────────────────────────────────
+TEXT_KEYS = [
+    "client_nom","site_nom","adresse","ville","province","code_postal","neq",
+    "contact_ee_nom","contact_ee_mail","contact_ee_tel","contact_ee_ext",
+    "contact_maint_nom","contact_maint_mail","contact_maint_tel","contact_maint_ext",
+    "rempli_nom","rempli_mail","rempli_tel","rempli_ext","sign_nom","sign_mail",
+    "sauver_ges","roi_vise","investissement_prevu","autres_objectifs",
+    "autres_services","temps_fonctionnement",
+]
+BOOL_KEYS = [
+    "economie_energie","gain_productivite","remplacement_equipement",
+    "controle","maintenance","ventilation_service",
+]
+PRIO_KEYS = [
+    "priorite_energie","priorite_roi","priorite_ges","priorite_prod","priorite_maintenance",
+]
+FICHIER_CATS = ["elec", "comb", "aut", "pid"]
+
+def collecter_donnees():
+    d = {k: str(st.session_state.get(k, "") or "") for k in TEXT_KEYS}
+    d["neq_clean"] = re.sub(r"\D", "", d["neq"])
+    d.update({k: bool(st.session_state.get(k, False)) for k in BOOL_KEYS})
+    d.update({k: int(st.session_state.get(k, 5)) for k in PRIO_KEYS})
+    d.update({f"eq_{k}": eq_rows(k) for k in EQ_SCHEMA})
+    d["rempli_date"] = str(st.session_state.get("rempli_date", "") or "")
+    d["fichiers"] = st.session_state.get("fichiers_sauves", {})
+    d["langue"] = st.session_state.get("langue", "Français")
+    return d
+
+def _est_vide(d):
+    """Vrai tant que rien n'a été saisi (évite de créer des lignes vides en base)."""
+    if any(str(d.get(k, "")).strip() for k in TEXT_KEYS): return False
+    if any(d.get(k) for k in BOOL_KEYS): return False
+    if any(d.get(f"eq_{k}") for k in EQ_SCHEMA): return False
+    if any(d.get("fichiers", {}).values()): return False
+    return True
+
+def charger_donnees(data):
+    """Remet les données sauvegardées dans la session, avec les bons types.
+    Les tableaux d'équipements et les fichiers ne sont PAS des clés de widgets
+    (Streamlit interdit de les écrire via session_state)."""
+    if not isinstance(data, dict): return
+    for k in TEXT_KEYS:
+        if k in data and data[k] is not None:
+            st.session_state[k] = str(data[k])
+    if not data.get("neq") and data.get("neq_clean"):
+        st.session_state["neq"] = str(data["neq_clean"])
+    for k in BOOL_KEYS:
+        if k in data:
+            st.session_state[k] = bool(_bool(data[k]))
+    for k in PRIO_KEYS:
+        if k in data:
+            try: st.session_state[k] = max(0, min(10, int(data[k])))
+            except (TypeError, ValueError): pass
+    try:
+        st.session_state["rempli_date"] = date.fromisoformat(str(data.get("rempli_date", ""))[:10])
+    except ValueError:
+        pass
+    for k in EQ_SCHEMA:
+        if f"eq_{k}" in data:
+            st.session_state[f"eq_{k}"] = _eq_records(_eq_df(data[f"eq_{k}"], k), k)
+        elif k in data:  # ancien format
+            st.session_state[f"eq_{k}"] = _migrer_ancien_eq(k, data[k])
+    if isinstance(data.get("fichiers"), dict):
+        st.session_state["fichiers_sauves"] = data["fichiers"]
+    if data.get("langue") in ("Français", "English"):
+        st.session_state["langue"] = data["langue"]
+
+def get_or_create_form_id():
+    if "form_id" in st.session_state:
+        return st.session_state["form_id"]
+    fid = st.query_params.get("form_id")
+    try:
+        fid = str(uuid.UUID(fid)) if fid else None  # refuse tout identifiant non UUID
+    except ValueError:
+        fid = None
+    if fid:
+        st.session_state["form_id"] = fid
+        if SUPABASE_OK:
+            try:
+                res = sb.table("forms").select("data").eq("form_id", fid).execute()
+                if res.data:
+                    data = res.data[0].get("data") or {}
+                    charger_donnees(data)
+                    st.session_state["_digest"] = _digest(collecter_donnees())
+            except Exception:
+                st.session_state["_erreur_reprise"] = True
+        return fid
+    new_id = str(uuid.uuid4())
+    st.session_state["form_id"] = new_id
+    st.query_params["form_id"] = new_id
+    # La ligne Supabase est créée à la première saisie (voir autosave)
+    return new_id
+
+def save_form(form_id):
+    if not SUPABASE_OK: return False
+    data = collecter_donnees()
+    try:
+        sb.table("forms").upsert({
+            "form_id": form_id, "data": data,
+            "email_contact": data.get("contact_ee_mail",""),
+            "status": st.session_state.get("_statut", "en_cours"),
+        }).execute()
+        return True
+    except Exception:
+        return False
+
+def _digest(payload):
+    return hashlib.md5(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()
+    ).hexdigest()
+
+def autosave(form_id):
+    payload = collecter_donnees()
+    if _est_vide(payload): return
+    digest = _digest(payload)
+    if st.session_state.get("_digest") != digest:
+        if save_form(form_id):
+            st.session_state["_digest"] = digest
+
+# ── Fichiers (Supabase Storage) ───────────────
+def _chemin_fichier(form_id, cat, name):
+    nom = re.sub(r"[^A-Za-z0-9_.-]+", "_", (name or "").strip()).lstrip(".") or "fichier"
+    return f"{form_id}/{cat}/{nom}"
+
+def sauver_fichiers(form_id, cat, files):
+    """Envoie les nouveaux fichiers dans le bucket ; mémorise leurs noms."""
+    if not SUPABASE_OK or not files: return
+    sauves = st.session_state.setdefault("fichiers_sauves", {})
+    deja = st.session_state.setdefault("_fichiers_envoyes", set())
+    for f in files:
+        sig = (cat, f.name, f.size)
+        if sig in deja: continue
+        try:
+            sb.storage.from_(SB_BUCKET).upload(
+                _chemin_fichier(form_id, cat, f.name), f.getvalue(),
+                {"content-type": f.type or "application/pdf", "upsert": "true"})
+            deja.add(sig)
+            noms = sauves.setdefault(cat, [])
+            if f.name not in noms: noms.append(f.name)
+        except Exception:
+            st.session_state["_erreur_fichiers"] = True
+
+def lire_fichier_sauve(form_id, cat, name):
+    try:
+        return sb.storage.from_(SB_BUCKET).download(_chemin_fichier(form_id, cat, name))
+    except Exception:
+        return None
+
+form_id = get_or_create_form_id()
+
+# ── GROQ ─────────────────────────────────────
+def _groq_key():
+    key = os.getenv("GROQ_API_KEY") or os.getenv("GROQ_APIKEY")
+    try:
+        key = key or st.secrets.get("GROQ_API_KEY") or st.secrets.get("GROQ_APIKEY")
+    except Exception:
+        pass
+    return str(key).strip().strip('"').strip("'") if key else None
+
+GROQ_MODEL_DEFAUT = "openai/gpt-oss-20b"
+
+def groq_chat(question, lang_q="fr"):
+    q = (question or "").strip()
+    if not q: return "Aucune question fournie."
+    key = _groq_key()
+    if not key: return "Clé GROQ_API_KEY manquante dans Secrets."
+    sys_msg = (
+        "Tu es un assistant concis en efficacité énergétique industrielle. "
+        f"Réponds en {'français' if lang_q=='fr' else 'English'}. Sois bref et précis."
+    )
+    # llama-3.1-8b-instant a été arrêté par Groq le 16/08/2026.
+    # Modèle configurable via le secret GROQ_MODEL.
+    try:
+        model = st.secrets.get("GROQ_MODEL", "") or GROQ_MODEL_DEFAUT
+    except Exception:
+        model = GROQ_MODEL_DEFAUT
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={"model": model,
+                  "messages":[{"role":"system","content":sys_msg},{"role":"user","content":q}],
+                  "temperature":0.2,
+                  # gpt-oss est un modèle « à raisonnement » : on limite la réflexion
+                  # et on laisse assez de jetons pour que la réponse ne soit pas vide.
+                  "reasoning_effort":"low",
+                  "max_completion_tokens":1500},
+            timeout=45
+        )
+        if r.status_code != 200:
+            try:
+                detail = r.json().get("error", {}).get("message", "")
+            except Exception:
+                detail = r.text[:200]
+            return f"Erreur Groq ({r.status_code}) : {detail}".strip(" :")
+        rep = (r.json()["choices"][0]["message"].get("content") or "").strip()
+        return rep or "Erreur : réponse vide de l'assistant, réessayez."
+    except Exception as e:
+        return f"Erreur réseau : {e}"
+
+# ─────────────────────────────────────────────
+# SIDEBAR
+# ─────────────────────────────────────────────
+lang = "fr" if st.session_state["langue"] == "Français" else "en"
+
+def _changer_langue(nouvelle):
+    """Change la langue en conservant les tableaux d'équipements
+    (les éditeurs sont recréés à partir des données courantes)."""
+    st.session_state["langue"] = nouvelle
+    st.session_state["_ed_ver"] = st.session_state.get("_ed_ver", 0) + 1
+    st.rerun()
+
+with st.sidebar:
+    st.markdown(f"""
+    <div style="display:flex;align-items:center;gap:10px;
+                padding-bottom:12px;border-bottom:0.5px solid {BORDER};margin-bottom:4px">
+      <div style="width:30px;height:30px;background:{P};border-radius:6px;
+                  display:flex;align-items:center;justify-content:center;
+                  font-size:13px;font-weight:600;color:#333;flex-shrink:0">AF</div>
+      <div>
+        <div style="font-size:13px;font-weight:600;color:{TEXT};line-height:1.2">Audit Flash</div>
+        <div style="font-size:11px;color:{TEXT3}">Soteck Clauger</div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    st.markdown(f'<div class="sb-section-label">{"Langue" if lang=="fr" else "Language"}</div>',
+                unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Français", key="btn_fr",
+                     type="primary" if lang=="fr" else "secondary",
+                     width="stretch"):
+            _changer_langue("Français")
+    with c2:
+        if st.button("English", key="btn_en",
+                     type="primary" if lang=="en" else "secondary",
+                     width="stretch"):
+            _changer_langue("English")
+
+    st.markdown(f'<div class="sb-section-label" style="margin-top:8px">{"Apparence" if lang=="fr" else "Theme"}</div>',
+                unsafe_allow_html=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("Clair", key="btn_clair",
+                     type="primary" if st.session_state["ui_theme"]=="Clair" else "secondary",
+                     width="stretch"):
+            st.session_state["ui_theme"] = "Clair"; st.rerun()
+    with c2:
+        if st.button("Sombre", key="btn_sombre",
+                     type="primary" if st.session_state["ui_theme"]=="Sombre" else "secondary",
+                     width="stretch"):
+            st.session_state["ui_theme"] = "Sombre"; st.rerun()
+
+    st.divider()
+
+    st.markdown('<div class="sb-chat">', unsafe_allow_html=True)
+    st.markdown('<div class="sb-chat-header">Assistant Audit Flash</div>', unsafe_allow_html=True)
+    q_text = st.text_area(
+        "Question",
+        key="chatbot_input",
+        placeholder="Ex : C'est quoi un VFD ?" if lang=="fr" else "E.g.: What is a VFD?",
+        height=78,
+        label_visibility="collapsed"
+    )
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        if st.button("Envoyer ▶" if lang=="fr" else "Send ▶", key="btn_send", width="stretch"):
+            if q_text.strip():
+                with st.spinner("..."):
+                    st.session_state["chatbot_response"] = groq_chat(q_text, lang)
+            else:
+                st.warning("Écrivez une question." if lang=="fr" else "Write a question.")
+    with c2:
+        if st.button("✕", key="btn_clr", help="Effacer"):
+            st.session_state["chatbot_response"] = ""
+    resp = st.session_state.get("chatbot_response", "")
+    if resp:
+        if resp.startswith(("Erreur","Clé","⚠️")):
+            st.error(resp)
+        else:
+            _resp_html = html.escape(resp).replace("\n", "<br>")
+            st.markdown(f'<div class="chat-response">{_resp_html}</div>', unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    st.divider()
+
+    try:
+        _host  = st.context.headers.get("host", "")
+        _proto = "https" if "streamlit.app" in _host else "http"
+        _base  = f"{_proto}://{_host}".rstrip("/")
+    except Exception:
+        _base = ""
+    if not _base:
+        try: _base = st.secrets.get("PUBLIC_BASE_URL", "").rstrip("/")
+        except Exception: _base = ""
+
+    resume_url = f"{_base}?form_id={form_id}" if _base else f"?form_id={form_id}"
+    enc = urllib.parse.quote_plus(resume_url)
+    lbl_reprise = "Lien de reprise" if lang=="fr" else "Resume link"
+    lbl_copier  = "Copier le lien" if lang=="fr" else "Copy link"
+    lbl_copied  = "Copié !" if lang=="fr" else "Copied!"
+    lbl_email   = "Envoyer par courriel" if lang=="fr" else "Send by email"
+
+    st.markdown(
+        f'''<div class="sb-link">
+  <div class="sb-link-label">{lbl_reprise}</div>
+  <div class="sb-link-url">{resume_url}</div>
+</div>''', unsafe_allow_html=True)
+
+    st.iframe(
+        f'''<button onclick="navigator.clipboard.writeText(\'{resume_url}\').then(()=>{{
+            this.textContent=\'{lbl_copied}\';
+            setTimeout(()=>{{this.textContent=\'{lbl_copier}\';}},2000);}});"
+            style="width:100%;padding:7px 10px;background:#cddc39;color:#1a1a1a;
+                   border:none;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;">
+            {lbl_copier}
+        </button>''', height=46)
+
+    _subj = urllib.parse.quote(
+        "Formulaire Audit Flash – Soteck Clauger" if lang=="fr"
+        else "Flash Audit Form – Soteck Clauger")
+    _body = urllib.parse.quote(
+        ("Bonjour,\n\nVoici le lien pour reprendre votre formulaire Audit Flash :\n\n"
+         + resume_url + "\n\nCordialement,\nSoteck Clauger") if lang=="fr"
+        else ("Hello,\n\nHere is the link to resume your Flash Audit form:\n\n"
+         + resume_url + "\n\nBest regards,\nSoteck Clauger"))
+    st.link_button(f"✉ {lbl_email}",
+                   f"mailto:?subject={_subj}&body={_body}",
+                   width="stretch")
+
+    if _base:
+        try:
+            import qrcode
+            _img = qrcode.make(resume_url)
+            _buf = BytesIO(); _img.save(_buf, "PNG"); _buf.seek(0)
+            _cap = "Scanner pour reprendre" if lang=="fr" else "Scan to resume"
+            st.image(_buf, width=110, caption=_cap)
+        except Exception:
+            pass
+    else:
+        st.caption(
+            "Ajoutez PUBLIC_BASE_URL dans Secrets pour activer le QR code." if lang=="fr"
+            else "Add PUBLIC_BASE_URL to Secrets to enable QR code.")
+
+# ─────────────────────────────────────────────
+# TRADUCTIONS
+# ─────────────────────────────────────────────
 t = T[lang]
-st.session_state["_EQ"] = {k: v for k, v in t.items() if k.startswith("label_")}
 
 # ─────────────────────────────────────────────
 # HEADER PRINCIPAL
@@ -892,8 +1029,7 @@ _col_l, _col_t, _col_sp = st.columns([2, 2, 6])
 with _col_l:
     if st.button("🌐 Français" if lang=="en" else "🌐 English",
                  key="main_lang_toggle", help="Changer la langue"):
-        st.session_state["langue"] = "English" if lang=="fr" else "Français"
-        st.rerun()
+        _changer_langue("English" if lang=="fr" else "Français")
 with _col_t:
     _next_theme = "Sombre" if st.session_state["ui_theme"]=="Clair" else "Clair"
     _icon = "🌙" if st.session_state["ui_theme"]=="Clair" else "☀️"
@@ -938,6 +1074,12 @@ welcome = ("Remplissez toutes les sections ci-dessous. Vos données sont sauvega
            if lang=="fr" else
            "Fill out all sections below. Your data is automatically saved.")
 st.markdown(f'<div class="info-banner">{welcome}</div>', unsafe_allow_html=True)
+if not SUPABASE_OK:
+    st.warning(_L("Sauvegarde en ligne indisponible : le lien de reprise ne fonctionnera pas.",
+                  "Online saving unavailable: the resume link will not work."))
+if st.session_state.pop("_erreur_reprise", False):
+    st.error(_L("Impossible de récupérer le formulaire sauvegardé. Réessayez plus tard.",
+                "Could not load the saved form. Please try again later."))
 url_site = "https://www.soteck.com/fr" if lang=="fr" else "https://www.soteck.com/en"
 st.markdown(f'🔗 **[Soteck Clauger]({url_site})**')
 
@@ -971,11 +1113,8 @@ def calcul_progression():
         score += 1
     if st.session_state.get("sauver_ges","").strip() or st.session_state.get("roi_vise","").strip():
         score += 1
-    for key in ["chaudieres","frigo","compresseur","pompes","ventilation_eq","machines","eclairage","depoussieur"]:
-        df = _df_depuis_editor(key)
-        if not df.empty:
-            score += 1
-            break
+    if any(eq_rows(k) for k in EQ_SCHEMA):
+        score += 1
     total_prio = sum([
         st.session_state.get("priorite_energie", 0),
         st.session_state.get("priorite_roi", 0),
@@ -1014,15 +1153,31 @@ st.markdown(f"""
 # ─────────────────────────────────────────────
 # HELPER éditeur
 # ─────────────────────────────────────────────
-def make_editor(key, columns, col_cfg=None):
+def make_editor(key):
+    """Tableau d'équipements éditable.
+    - Les données vivent dans st.session_state[f"eq_{key}"] (sauvegardées/rechargées).
+    - Le tableau de départ est figé tant que _ed_ver ne change pas (sinon
+      Streamlit réappliquerait les modifications en double).
+    - _ed_ver change au changement de langue : l'éditeur est recréé
+      avec les données courantes et les nouveaux libellés."""
+    ver = st.session_state.get("_ed_ver", 0)
+    bkey = f"_base_{key}"
+    if st.session_state.get(f"{bkey}_v") != ver or bkey not in st.session_state:
+        st.session_state[bkey] = _eq_df(eq_rows(key), key)
+        st.session_state[f"{bkey}_v"] = ver
+    cfg = {}
+    for c, lk, kind in EQ_SCHEMA[key]:
+        if kind == "bool":
+            cfg[c] = st.column_config.CheckboxColumn(t[lk], default=False)
+        elif kind == "num":
+            cfg[c] = st.column_config.NumberColumn(t[lk], step=0.5, min_value=0.0)
+        else:
+            cfg[c] = st.column_config.TextColumn(t[lk])
     df = st.data_editor(
-        pd.DataFrame(columns=columns), num_rows="dynamic",
-        key=key, column_config=col_cfg or {}, use_container_width=True
+        st.session_state[bkey], num_rows="dynamic", key=f"ed_{key}_{ver}",
+        column_config=cfg, width="stretch", hide_index=True,
     )
-    prev = _df_depuis_editor(key)
-    if not prev.empty:
-        st.caption(t["apercu"])
-        st.dataframe(prev, use_container_width=True, hide_index=True)
+    st.session_state[f"eq_{key}"] = _eq_records(df, key)
     return df
 
 # ═══════════════════════════════════════════════
@@ -1060,7 +1215,7 @@ with st.expander(f"2 — {'Personnes contacts' if lang=='fr' else 'Contact Perso
         st.text_input(t["label_tel"], help=t["help_tel"], key="contact_ee_tel")
         st.text_input(t["label_ext"], key="contact_ee_ext")
     ee_mail = st.session_state.get("contact_ee_mail", "")
-    if ee_mail and not re.fullmatch(r"[^@]+@[^@]+\.[^@]+", ee_mail.strip()):
+    if ee_mail and not _email_ok(ee_mail):
         st.warning("Courriel EE invalide." if lang=="fr" else "Invalid EE email.")
 
     st.markdown("---")
@@ -1078,7 +1233,9 @@ with st.expander(f"2 — {'Personnes contacts' if lang=='fr' else 'Contact Perso
     c1, c2, c3 = st.columns(3)
     with c1:
         st.text_input(t["label_nom"], key="rempli_nom")
-        st.date_input(t["label_date"], value=date.today(), key="rempli_date")
+        if not isinstance(st.session_state.get("rempli_date"), date):
+            st.session_state["rempli_date"] = date.today()
+        st.date_input(t["label_date"], key="rempli_date")
     with c2:
         st.text_input(t["label_mail"], key="rempli_mail")
     with c3:
@@ -1093,7 +1250,7 @@ with st.expander(f"2 — {'Personnes contacts' if lang=='fr' else 'Contact Perso
     with c2:
         st.text_input(t["label_mail"], help=t["help_mail"], key="sign_mail")
         sm = st.session_state.get("sign_mail", "")
-        if sm and not re.fullmatch(r"[^@]+@[^@]+\.[^@]+", sm.strip()):
+        if sm and not _email_ok(sm):
             st.warning("Courriel signataire invalide." if lang=="fr"
                        else "Invalid signatory email.")
 
@@ -1118,11 +1275,22 @@ with st.expander(f"3 — {'Documents à fournir' if lang=='fr' else 'Documents t
              t["label_fcomb"]: facture_comb  or [],
              t["label_fautres"]: facture_aut or [],
              t["label_fpid"]: plans_pid or []}
-    if any(all_f.values()):
+    # Sauvegarde en ligne des fichiers pour qu'ils survivent à la reprise
+    for cat, files in zip(FICHIER_CATS, all_f.values()):
+        sauver_fichiers(form_id, cat, files)
+    if st.session_state.pop("_erreur_fichiers", False):
+        st.warning(_L("Certains fichiers n'ont pas pu être sauvegardés en ligne : "
+                      "ils seront perdus si vous quittez la page avant de soumettre.",
+                      "Some files could not be saved online: they will be lost if "
+                      "you leave the page before submitting."))
+    _sauves = st.session_state.get("fichiers_sauves", {})
+    _lignes = []
+    for cat, (lbl, files) in zip(FICHIER_CATS, all_f.items()):
+        noms = list(dict.fromkeys([f.name for f in files] + list(_sauves.get(cat, []))))
+        _lignes += [f"- `{n}` — {lbl}" for n in noms]
+    if _lignes:
         st.markdown(f"**{t['fichiers']}**")
-        for lbl, files in all_f.items():
-            for f in files:
-                st.markdown(f"- `{f.name}` — {lbl}")
+        st.markdown("\n".join(_lignes))
 
 st.session_state["facture_elec_files"] = facture_elec or []
 st.session_state["facture_comb_files"]  = facture_comb  or []
@@ -1150,45 +1318,10 @@ with st.expander(f"4 — {'Objectifs du client' if lang=='fr' else 'Client Objec
 # ═══════════════════════════════════════════════
 st.markdown('<div id="equipements"></div>', unsafe_allow_html=True)
 with st.expander(f"5 — {'Liste des équipements' if lang=='fr' else 'Equipment List'}"):
-    tab1,tab2,tab3,tab4,tab5,tab6,tab7,tab8 = st.tabs([
-        t["tab_chaud"], t["tab_frigo"], t["tab_comp"], t["tab_dep"],
-        t["tab_pompes"], t["tab_vent"], t["tab_mach"], t["tab_ecl"],
-    ])
-    with tab1:
-        make_editor("chaudieres", [
-            "Nom", t["label_type_chaudiere"], t["label_rendement_chaudiere"],
-            t["label_taille_chaudiere"], t["label_appoint_eau"],
-            t["label_micro_modulation"], t["label_economiseur_chaudiere"],
-        ])
-    with tab2:
-        make_editor("frigo", ["Nom", t["label_capacite_frigo"], t["label_nom_frigorigenes"]])
-    with tab3:
-        make_editor("compresseur", ["Nom", t["label_puissance_comp"], t["label_variation_vitesse"]],
-            {t["label_variation_vitesse"]: st.column_config.CheckboxColumn(default=False)})
-    with tab4:
-        make_editor("depoussieur", [
-            "Nom", t["label_puissance_dep_hp"], t["label_vfd_dep"], t["label_marque_dep"]
-        ], {
-            t["label_puissance_dep_hp"]: st.column_config.NumberColumn(step=0.5, min_value=0.0),
-            t["label_vfd_dep"]: st.column_config.CheckboxColumn(default=False),
-        })
-    with tab5:
-        make_editor("pompes", [
-            "Nom", t["label_type_pompe"], t["label_puissance_pompe"],
-            t["label_rendement_pompe"], t["label_vitesse_variable_pompe"],
-        ], {t["label_vitesse_variable_pompe"]: st.column_config.CheckboxColumn(default=False)})
-    with tab6:
-        make_editor("ventilation_eq", ["Nom", t["label_type_ventilation"], t["label_puissance_ventilation"]])
-    with tab7:
-        make_editor("machines", [
-            "Nom", t["label_puissance_machine"], t["label_taux_utilisation"],
-            t["label_rendement_machine"], t["label_source_energie_machine"],
-        ])
-    with tab8:
-        make_editor("eclairage", [
-            "Nom", t["label_type_eclairage"],
-            t["label_puissance_totale_eclairage"], t["label_heures_utilisation"],
-        ])
+    _tabs = st.tabs([t[EQ_TAB[k]] for k in EQ_SCHEMA])
+    for _tab, _k in zip(_tabs, EQ_SCHEMA):
+        with _tab:
+            make_editor(_k)
 
 # ═══════════════════════════════════════════════
 # SECTION 6 — PRIORITÉS
@@ -1196,23 +1329,20 @@ with st.expander(f"5 — {'Liste des équipements' if lang=='fr' else 'Equipment
 st.markdown('<div id="priorites"></div>', unsafe_allow_html=True)
 with st.expander(f"6 — {'Priorités stratégiques' if lang=='fr' else 'Strategic Priorities'}"):
     st.caption(t["intro_prio"])
+    for _k in PRIO_KEYS:
+        st.session_state.setdefault(_k, 5)
     c1, c2 = st.columns(2)
     with c1:
         p_e = st.slider(t["label_p_ener"], 0, 10,
-                        st.session_state.get("priorite_energie", 5),
                         help=t["help_p_ener"], key="priorite_energie")
-        p_r = st.slider(t["label_p_roi"], 1, 10,
-                        st.session_state.get("priorite_roi", 5),
+        p_r = st.slider(t["label_p_roi"], 0, 10,
                         help=t["help_p_roi"], key="priorite_roi")
         p_g = st.slider(t["label_p_ges"], 0, 10,
-                        st.session_state.get("priorite_ges", 5),
                         help=t["help_p_ges"], key="priorite_ges")
     with c2:
         p_p = st.slider(t["label_p_prod"], 0, 10,
-                        st.session_state.get("priorite_prod", 5),
                         help=t["help_p_prod"], key="priorite_prod")
         p_m = st.slider(t["label_p_maint"], 0, 10,
-                        st.session_state.get("priorite_maintenance", 5),
                         help=t["help_p_maint"], key="priorite_maintenance")
     total = p_e + p_r + p_g + p_p + p_m
     if total > 0:
@@ -1236,8 +1366,10 @@ with st.expander(f"6 — {'Priorités stratégiques' if lang=='fr' else 'Strateg
             ax.set_xlabel("%", fontsize=8); ax.set_xlim(0, 100)
             ax.tick_params(axis="both", labelsize=8)
             ax.set_facecolor("none"); fig.patch.set_alpha(0)
-            plt.tight_layout(); st.pyplot(fig)
+            plt.tight_layout(); st.pyplot(fig); plt.close(fig)
     else:
+        for _k in ["poids_energie","poids_roi","poids_ges","poids_prod","poids_maintenance"]:
+            st.session_state[_k] = 0.0
         st.warning(t["warning_prio"])
 
 # ═══════════════════════════════════════════════
@@ -1254,190 +1386,217 @@ with st.expander(f"7 — {'Services complémentaires' if lang=='fr' else 'Additi
 # ═══════════════════════════════════════════════
 # SECTION 8 — PDF + EXCEL + SOUMISSION
 # ═══════════════════════════════════════════════
+
+# ── Contenu commun PDF / Excel / courriel ─────
+def _s(k):
+    return str(st.session_state.get(k, "") or "").strip()
+
+def _adresse():
+    parts = [_s("adresse"), _s("ville"), f"{_s('province')} {_s('code_postal')}".strip()]
+    return ", ".join(p for p in parts if p)
+
+def _contact(prefix):
+    tel = _s(f"{prefix}_tel")
+    ext = _s(f"{prefix}_ext")
+    if tel and ext:
+        tel += f" ({_L('poste', 'ext.')} {ext})"
+    return " – ".join(x for x in [_s(f"{prefix}_nom"), _s(f"{prefix}_mail"), tel] if x)
+
+def _yn_k(k):
+    return _yn(bool(st.session_state.get(k, False)))
+
+def resume_sections():
+    """[(titre, [(libellé, valeur), ...]), ...] — tous les champs saisis."""
+    rempli = _contact("rempli")
+    rd = st.session_state.get("rempli_date")
+    if rd:
+        rempli = f"{rempli} ({rd})" if rempli else str(rd)
+    return [
+        (_L("Informations générales", "General information"), [
+            (t["label_client_nom"].rstrip(" *"), _s("client_nom")),
+            (t["label_site_nom"].rstrip(" *"), _s("site_nom")),
+            (t["label_adresse"], _adresse()),
+            ("NEQ", re.sub(r"\D", "", _s("neq"))),
+            (t["label_temps"], _s("temps_fonctionnement")),
+        ]),
+        ("Contacts", [
+            (t["sous_ee"], _contact("contact_ee")),
+            (t["sous_maint"], _contact("contact_maint")),
+            (t["titre_rempli"], rempli),
+            (t["sous_sign"], " – ".join(x for x in [_s("sign_nom"), _s("sign_mail")] if x)),
+        ]),
+        (_L("Objectifs", "Objectives"), [
+            (t["label_ges"], _s("sauver_ges").rstrip("%").strip()),
+            (t["label_eco"], _yn_k("economie_energie")),
+            (t["label_prod"], _yn_k("gain_productivite")),
+            (t["label_roi"], _s("roi_vise")),
+            (t["label_rempl"], _yn_k("remplacement_equipement")),
+            (t["label_invest"], _s("investissement_prevu")),
+            (t["label_autres_obj"], _s("autres_objectifs")),
+        ]),
+        ("Services", [
+            (t["label_controle"], _yn_k("controle")),
+            (t["label_maintenance"], _yn_k("maintenance")),
+            (t["label_ventilation"], _yn_k("ventilation_service")),
+            (t["label_autres_svc"], _s("autres_services")),
+        ]),
+    ]
+
+def priorites():
+    vals = [float(st.session_state.get(k, 0) or 0) for k in
+            ["poids_energie","poids_roi","poids_ges","poids_prod","poids_maintenance"]]
+    if sum(vals) <= 0: return {}
+    return dict(zip([t["r_ener"], t["r_roi"], t["r_ges"], t["r_prod"], t["r_maint"]], vals))
+
+def equipements():
+    return {t[EQ_TAB[k]]: eq_details(k) for k in EQ_SCHEMA}
+
+NA = "N/A"
+
+# ── PDF ───────────────────────────────────────
+class _AuditPDF(FPDF):
+    def footer(self):
+        try: self.image(os.path.join(BASE_DIR, "Image", "sous-page.jpg"), x=10, y=265, w=190)
+        except Exception: pass
+
+def generer_pdf():
+    pdf = _AuditPDF()
+    pdf.set_auto_page_break(auto=True, margin=34)  # laisse la place au pied de page
+    try:
+        pdf.add_font("DV", "",  os.path.join(BASE_DIR, "fonts", "DejaVuSans.ttf"))
+        pdf.add_font("DV", "B", os.path.join(BASE_DIR, "fonts", "DejaVuSans-Bold.ttf"))
+        F = "DV"
+    except Exception:
+        F = "Helvetica"
+    pdf.add_page()
+
+    def sec(txt):
+        pdf.ln(2)
+        pdf.set_fill_color(205, 220, 57)
+        pdf.set_font(F, "B", 11)
+        pdf.cell(0, 8, txt, new_x=XPos.LMARGIN, new_y=YPos.NEXT, fill=True)
+        pdf.ln(1)
+
+    def ligne(txt, bold=False, h=6):
+        pdf.set_font(F, "B" if bold else "", 10)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(0, h, txt, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    try: pdf.image(os.path.join(BASE_DIR, "Image", "Logo Soteck.jpg"), x=160, y=8, w=35)
+    except Exception: pass
+
+    pdf.set_font(F, "B", 16)
+    pdf.cell(0, 10, _L("AUDIT FLASH – Résumé", "FLASH AUDIT – Summary"),
+             new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
+    pdf.set_font(F, "", 9)
+    pdf.cell(0, 6, _L("Généré le ", "Generated on ") + date.today().strftime("%d/%m/%Y"),
+             new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
+    pdf.ln(8)
+
+    n = 0
+    for n, (titre, champs) in enumerate(resume_sections(), start=1):
+        sec(f"{n}. {titre}")
+        for lbl, val in champs:
+            ligne(f"{lbl} : {val or NA}")
+
+    n += 1
+    sec(f"{n}. {_L('Priorités', 'Priorities')}")
+    prio = priorites()
+    if prio:
+        for k, v in prio.items():
+            ligne(f"  - {k} : {v:.0%}")
+    else:
+        ligne(_L("  Non renseignées", "  Not provided"))
+
+    n += 1
+    sec(f"{n}. {_L('Équipements identifiés', 'Equipment identified')}")
+    for bloc, items in equipements().items():
+        ligne(f"{bloc} :", bold=True, h=7)
+        if items:
+            for it in items:
+                ligne(f"  - {_one_line(it)}")
+        else:
+            ligne(f"    ({t['aucun_eq']})")
+
+    n += 1
+    sec(f"{n}. {t['fichiers']}")
+    noms = noms_fichiers()
+    if any(noms.values()):
+        for lbl, lst in noms.items():
+            if lst: ligne(f"{lbl} : {', '.join(lst)}")
+    else:
+        ligne(_L("  Aucun fichier", "  No files"))
+
+    return bytes(pdf.output())
+
+# ── Fichiers joints (session courante + sauvegardés en ligne) ──
+def _cat_labels():
+    return dict(zip(FICHIER_CATS, [t["label_felec"], t["label_fcomb"], t["label_fautres"], t["label_fpid"]]))
+
+def _fichiers_session():
+    return dict(zip(FICHIER_CATS, [
+        st.session_state.get("facture_elec_files", []),
+        st.session_state.get("facture_comb_files", []),
+        st.session_state.get("facture_aut_files", []),
+        st.session_state.get("plans_pid_files", []),
+    ]))
+
+def noms_fichiers():
+    sauves = st.session_state.get("fichiers_sauves", {})
+    out = {}
+    for cat, files in _fichiers_session().items():
+        out[_cat_labels()[cat]] = list(dict.fromkeys(
+            [f.name for f in (files or [])] + list(sauves.get(cat, []))))
+    return out
+
+def pieces_jointes():
+    """[(nom, octets)] : fichiers de la session + ceux sauvegardés lors d'une visite précédente."""
+    sauves = st.session_state.get("fichiers_sauves", {})
+    out, manquants = [], []
+    for cat, files in _fichiers_session().items():
+        presents = set()
+        for f in files or []:
+            out.append((f.name, f.getvalue())); presents.add(f.name)
+        for nom in sauves.get(cat, []):
+            if nom in presents: continue
+            data = lire_fichier_sauve(form_id, cat, nom) if SUPABASE_OK else None
+            if data: out.append((nom, data))
+            else: manquants.append(nom)
+    return out, manquants
+
+def _destinataires():
+    defaut = ["mbencharif@soteck.com", "pdelorme@soteck.com"]
+    try:
+        v = st.secrets.get("EMAIL_DESTINATAIRES", defaut)
+    except Exception:
+        v = defaut
+    if isinstance(v, str):
+        v = [x.strip() for x in v.split(",")]
+    return [x for x in v if _email_ok(x)] or defaut
+
 st.markdown('<div id="pdf"></div>', unsafe_allow_html=True)
 with st.expander(f"8 — {'Récapitulatif et PDF' if lang=='fr' else 'Summary and PDF'}"):
     st.markdown(f'<div class="info-banner">{t["info_note"]}</div>', unsafe_allow_html=True)
-    st.markdown("")
 
-    # ── Génération PDF ────────────────────────
-    def generer_pdf(*, client_nom, site_nom, adresse, ville, province, code_postal,
-                    neq_val, contact_ee_nom, contact_ee_mail, contact_ee_tel,
-                    contact_maint_nom, rempli_nom, rempli_date_str, sign_nom,
-                    temps_fonctionnement, sauver_ges, economie_energie, gain_productivite,
-                    roi_vise, investissement_prevu, autres_objectifs,
-                    priorites, equipements, controle, maintenance, ventilation_svc,
-                    autres_services, lang_pdf="fr"):
-        pdf = FPDF()
-        pdf.set_auto_page_break(auto=True, margin=15)
-        pdf.add_page()
-
-        # ── Polices ── correction 1 : suppression de uni=True (déprécié fpdf2 >= 2.5.1)
-        try:
-            pdf.add_font("DV", "",  "fonts/DejaVuSans.ttf")
-            pdf.add_font("DV", "B", "fonts/DejaVuSans-Bold.ttf")
-            FR = FB = "DV"
-        except Exception:
-            FR = FB = "Arial"
-
-        BL = "-"
-
-        # ── correction 2 : ln=True → new_x/new_y (déprécié fpdf2 >= 2.5.2)
-        def sec(txt):
-            pdf.set_fill_color(205, 220, 57)
-            pdf.set_font(FB, "B", 11)
-            pdf.cell(0, 8, txt, new_x=XPos.LMARGIN, new_y=YPos.NEXT, fill=True)
-            pdf.ln(1)
-
-        def row(lbl, val):
-            pdf.set_font(FR, "", 10)
-            pdf.cell(0, 7, f"{lbl} : {val or 'N/A'}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-
-        try: pdf.image("Image/Logo Soteck.jpg", x=160, y=8, w=35)
-        except Exception: pass
-
-        pdf.set_font(FB, "B", 16)
-        pdf.cell(0, 10, "AUDIT FLASH - Résumé",
-                 new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
-        pdf.set_font(FR, "", 9)
-        pdf.cell(0, 6, f"Généré le {date.today().strftime('%d/%m/%Y')}",
-                 new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
-        pdf.ln(6)
-
-        sec("1. Informations générales" if lang_pdf=="fr" else "1. General Information")
-        row("Client", client_nom); row("Site", site_nom)
-        if adresse or ville:
-            row("Adresse", f"{adresse}, {ville}, {province} {code_postal}".strip(", "))
-        if neq_val: row("NEQ", neq_val)
-        if temps_fonctionnement: row("Heures/an", temps_fonctionnement)
-        pdf.ln(2)
-
-        sec("2. Contacts")
-        row("Contact EE", f"{contact_ee_nom} – {contact_ee_mail} – {contact_ee_tel}")
-        row("Maintenance", contact_maint_nom)
-        row("Rempli par", f"{rempli_nom} ({rempli_date_str})")
-        row("Signataire", sign_nom)
-        pdf.ln(2)
-
-        sec("3. Objectifs" if lang_pdf=="fr" else "3. Objectives")
-        row("Réduction GES", f"{sauver_ges}%")
-        row("Économie énergie", "Oui" if economie_energie else "Non")
-        row("Productivité", "Oui" if gain_productivite else "Non")
-        row("ROI visé", roi_vise)
-        row("Investissement", investissement_prevu)
-        if autres_objectifs:
-            pdf.set_font(FR, "", 10)
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(0, 7, f"Autres : {autres_objectifs}")
-        pdf.ln(2)
-
-        sec("4. Services" if lang_pdf=="fr" else "4. Services")
-        row("Contrôle", "Oui" if controle else "Non")
-        row("Maintenance", "Oui" if maintenance else "Non")
-        row("Ventilation", "Oui" if ventilation_svc else "Non")
-        if autres_services:
-            pdf.set_font(FR, "", 10)
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(0, 7, f"Autres : {autres_services}")
-        pdf.ln(2)
-
-        sec("5. Priorités" if lang_pdf=="fr" else "5. Priorities")
-        pdf.set_font(FR, "", 10)
-        if priorites:
-            for k, v in priorites.items():
-                try:
-                    pdf.cell(0, 7, f"  {BL} {k} : {float(v):.0%}",
-                             new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-                except Exception:
-                    pdf.cell(0, 7, f"  {BL} {k} : {v}",
-                             new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        else:
-            pdf.cell(0, 7, "  Non renseignées", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.ln(2)
-
-        sec("6. Équipements identifiés" if lang_pdf=="fr" else "6. Equipment Identified")
-        for bloc, items in equipements.items():
-            pdf.set_font(FB, "B", 10)
-            pdf.set_x(pdf.l_margin)
-            pdf.cell(0, 7, f"{bloc} :", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-            pdf.set_font(FR, "", 10)
-            if items:
-                for it in items:
-                    pdf.set_x(pdf.l_margin)
-                    pdf.multi_cell(0, 6, f"  {BL} {_one_line(str(it))}")
-            else:
-                pdf.set_x(pdf.l_margin)
-                pdf.cell(0, 7, f"    ({t['aucun_eq']})", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        try: pdf.image("Image/sous-page.jpg", x=10, y=265, w=190)
-        except Exception: pass
-
-        # ── correction 4 : output() sans dest="S" (déprécié fpdf2 >= 2.2.0)
-        return bytes(pdf.output())
-
-    # Boutons génération + téléchargement
     col_g, col_d = st.columns(2)
     with col_g:
-        if st.button(t["btn_gen"], use_container_width=True):
+        if st.button(t["btn_gen"], width="stretch"):
             missing = []
-            cn = st.session_state.get("client_nom","").strip()
-            sn = st.session_state.get("site_nom","").strip()
-            em = st.session_state.get("contact_ee_mail","").strip()
+            cn, sn, em = _s("client_nom"), _s("site_nom"), _s("contact_ee_mail")
             if not cn: missing.append(t["f_client"])
             if not sn: missing.append(t["f_site"])
-            if em and not re.match(r"[^@]+@[^@]+\.[^@]+", em): missing.append(t["f_mail"])
+            if em and not _email_ok(em): missing.append(t["f_mail"])
             if missing:
                 st.error(f"{t['err_missing']} {', '.join(missing)}")
             else:
-                p_e = float(st.session_state.get("poids_energie", 0))
-                p_r = float(st.session_state.get("poids_roi", 0))
-                p_g = float(st.session_state.get("poids_ges", 0))
-                p_p = float(st.session_state.get("poids_prod", 0))
-                p_m = float(st.session_state.get("poids_maintenance", 0))
-                prio = {}
-                if p_e + p_r + p_g + p_p + p_m > 0:
-                    prio = {t["r_ener"]: p_e, t["r_roi"]: p_r, t["r_ges"]: p_g,
-                            t["r_prod"]: p_p, t["r_maint"]: p_m}
-                eqs = {
-                    t["tab_chaud"]: _safe_details(_chaudieres_detaille),
-                    t["tab_frigo"]: _safe_details(_frigo_detaille),
-                    t["tab_comp"]:  _safe_details(_compresseurs_detaille),
-                    t["tab_dep"]:   _safe_details(_depoussieurs_detaille),
-                    t["tab_pompes"]:_safe_details(_pompes_detaille),
-                    t["tab_vent"]:  _safe_details(_ventilation_detaille),
-                    t["tab_mach"]:  _safe_details(_machines_detaille),
-                    t["tab_ecl"]:   _safe_details(_eclairage_detaille),
-                }
-                pdf_b = generer_pdf(
-                    client_nom=cn, site_nom=sn,
-                    adresse=st.session_state.get("adresse",""),
-                    ville=st.session_state.get("ville",""),
-                    province=st.session_state.get("province",""),
-                    code_postal=st.session_state.get("code_postal",""),
-                    neq_val=st.session_state.get("neq_clean",""),
-                    contact_ee_nom=st.session_state.get("contact_ee_nom",""),
-                    contact_ee_mail=st.session_state.get("contact_ee_mail",""),
-                    contact_ee_tel=st.session_state.get("contact_ee_tel",""),
-                    contact_maint_nom=st.session_state.get("contact_maint_nom",""),
-                    rempli_nom=st.session_state.get("rempli_nom",""),
-                    rempli_date_str=str(st.session_state.get("rempli_date", date.today())),
-                    sign_nom=st.session_state.get("sign_nom",""),
-                    temps_fonctionnement=st.session_state.get("temps_fonctionnement",""),
-                    sauver_ges=str(st.session_state.get("sauver_ges","")),
-                    economie_energie=bool(st.session_state.get("economie_energie", False)),
-                    gain_productivite=bool(st.session_state.get("gain_productivite", False)),
-                    roi_vise=str(st.session_state.get("roi_vise","")),
-                    investissement_prevu=str(st.session_state.get("investissement_prevu","")),
-                    autres_objectifs=str(st.session_state.get("autres_objectifs","")),
-                    priorites=prio, equipements=eqs,
-                    controle=bool(st.session_state.get("controle", False)),
-                    maintenance=bool(st.session_state.get("maintenance", False)),
-                    ventilation_svc=bool(st.session_state.get("ventilation_service", False)),
-                    autres_services=str(st.session_state.get("autres_services","")),
-                    lang_pdf=lang,
-                )
-                st.session_state["pdf_bytes"] = pdf_b
-                st.session_state["pdf_cn"] = cn
-                st.session_state["pdf_sn"] = sn
-                st.success(t["ok_pdf"])
+                try:
+                    st.session_state["pdf_bytes"] = generer_pdf()
+                    st.session_state["pdf_cn"] = cn
+                    st.session_state["pdf_sn"] = sn
+                    st.success(t["ok_pdf"])
+                except Exception as e:
+                    st.error(_L(f"Erreur lors de la génération du PDF : {e}",
+                                f"Error while generating the PDF: {e}"))
     with col_d:
         if "pdf_bytes" in st.session_state:
             cn = st.session_state.get("pdf_cn","client")
@@ -1445,37 +1604,38 @@ with st.expander(f"8 — {'Récapitulatif et PDF' if lang=='fr' else 'Summary an
             st.download_button(
                 t["btn_dl"], data=st.session_state["pdf_bytes"],
                 file_name=f"audit_flash_{_slug(sn)}_{_slug(cn)}.pdf",
-                mime="application/pdf", use_container_width=True
+                mime="application/pdf", width="stretch"
             )
 
     # ── Export Excel ──────────────────────────
     st.divider()
     if st.checkbox(t["lbl_excel"]):
-        data_xl = {
-            "Client": [st.session_state.get("client_nom","N/A")],
-            "Site":   [st.session_state.get("site_nom","N/A")],
-            "GES (%)": [st.session_state.get("sauver_ges","N/A")],
-            "ROI":    [st.session_state.get("roi_vise","N/A")],
-            "Contrôle": ["Oui" if st.session_state.get("controle") else "Non"],
-            "Maintenance": ["Oui" if st.session_state.get("maintenance") else "Non"],
-            "Ventilation": ["Oui" if st.session_state.get("ventilation_service") else "Non"],
-            "Poids Énergie":     [f"{float(st.session_state.get('poids_energie',0)):.0%}"],
-            "Poids ROI":         [f"{float(st.session_state.get('poids_roi',0)):.0%}"],
-            "Poids GES":         [f"{float(st.session_state.get('poids_ges',0)):.0%}"],
-            "Poids Productivité":[f"{float(st.session_state.get('poids_prod',0)):.0%}"],
-            "Poids Maintenance": [f"{float(st.session_state.get('poids_maintenance',0)):.0%}"],
-        }
+        c_sec, c_champ, c_val = _L("Section", "Section"), _L("Champ", "Field"), _L("Valeur", "Value")
+        rows = [{c_sec: titre, c_champ: lbl, c_val: val}
+                for titre, champs in resume_sections() for lbl, val in champs]
+        for k, v in priorites().items():
+            rows.append({c_sec: _L("Priorités", "Priorities"), c_champ: k, c_val: f"{v:.0%}"})
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="xlsxwriter") as w:
-            pd.DataFrame(data_xl).to_excel(w, index=False, sheet_name="Audit Flash")
+            pd.DataFrame(rows).to_excel(w, index=False, sheet_name=_L("Résumé", "Summary"))
+            for k in EQ_SCHEMA:
+                if not eq_rows(k): continue
+                df = _eq_df(eq_rows(k), k)
+                for c, _, kind in EQ_SCHEMA[k]:
+                    if kind == "bool": df[c] = df[c].map(_yn)
+                df.columns = [t[lk] for _, lk, _ in EQ_SCHEMA[k]]
+                nom_feuille = re.sub(r"[\[\]:*?/\\]", "", t[EQ_TAB[k]])[:31]
+                df.to_excel(w, index=False, sheet_name=nom_feuille)
+            for ws in w.sheets.values():
+                ws.set_column(0, 10, 28)
         buf.seek(0)
         st.download_button(
             t["btn_excel"], data=buf,
-            file_name=f"audit_flash_{_slug(st.session_state.get('site_nom','site'))}.xlsx",
+            file_name=f"audit_flash_{_slug(_s('site_nom') or 'site')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
 
-   # ── Soumission email ──────────────────────
+# ── Soumission email ──────────────────────
 st.divider()
 
 if "email_en_cours" not in st.session_state:
@@ -1486,12 +1646,12 @@ if "email_deja_envoye" not in st.session_state:
 
 if st.button(
     t["btn_soumettre"],
-    use_container_width=True,
+    width="stretch",
     disabled=st.session_state.email_en_cours or st.session_state.email_deja_envoye
 ):
 
     if st.session_state.email_deja_envoye:
-        st.warning("Le courriel a déjà été envoyé.")
+        st.warning(_L("Le courriel a déjà été envoyé.", "The email has already been sent."))
         st.stop()
 
     st.session_state.email_en_cours = True
@@ -1503,72 +1663,33 @@ if st.button(
         st.error(t["err_pdf"])
 
     else:
-        cn  = st.session_state.get("client_nom","")
-        sn  = st.session_state.get("site_nom","")
-        ee_m = st.session_state.get("contact_ee_mail","")
-        re_m = st.session_state.get("rempli_mail","")
-        facture_elec = st.session_state.get("facture_elec_files",[])
-        facture_comb = st.session_state.get("facture_comb_files",[])
-        facture_aut  = st.session_state.get("facture_aut_files",[])
-        plans        = st.session_state.get("plans_pid_files",[])
+        cn, sn = _s("client_nom"), _s("site_nom")
+        ee_m, re_m = _s("contact_ee_mail"), _s("rempli_mail")
 
-        def _nm(lst):
-            return ", ".join(f.name for f in (lst or [])) or "—"
-
-        lines = [
-            "Bonjour,\n",
-            "Ci-joint le résumé de l'Audit Flash.\n",
-            "——— INFOS GÉNÉRALES ———",
-            f"Client : {cn or 'N/A'}",
-            f"Site : {sn or 'N/A'}",
-            f"Adresse : {st.session_state.get('adresse','')} "
-            f"{st.session_state.get('ville','')} {st.session_state.get('province','')}".strip(),
-            "",
-            "——— CONTACTS ———",
-            f"EE : {st.session_state.get('contact_ee_nom','')} – {ee_m} – "
-            f"{st.session_state.get('contact_ee_tel','')}",
-            f"Maint. : {st.session_state.get('contact_maint_nom','')}",
-            f"Rempli : {st.session_state.get('rempli_nom','')} "
-            f"({st.session_state.get('rempli_date','')}) – {re_m}",
-            "",
-            "——— OBJECTIFS ———",
-            f"GES : {st.session_state.get('sauver_ges','')}%",
-            f"ROI : {st.session_state.get('roi_vise','')}",
-            "",
-            "——— ÉQUIPEMENTS ———",
-        ]
-
-        for lbl, fn in [
-            (t["tab_chaud"], _chaudieres_detaille),
-            (t["tab_frigo"], _frigo_detaille),
-            (t["tab_comp"],  _compresseurs_detaille),
-            (t["tab_dep"],   _depoussieurs_detaille),
-            (t["tab_pompes"],_pompes_detaille),
-            (t["tab_vent"],  _ventilation_detaille),
-            (t["tab_mach"],  _machines_detaille),
-            (t["tab_ecl"],   _eclairage_detaille),
-        ]:
-            L = _safe_details(fn)
+        lines = [_L("Bonjour,", "Hello,"), "",
+                 _L("Ci-joint le résumé de l'Audit Flash.", "Please find attached the Flash Audit summary."), ""]
+        for titre, champs in resume_sections():
+            lines.append(f"——— {titre.upper()} ———")
+            lines += [f"{lbl} : {val or NA}" for lbl, val in champs]
+            lines.append("")
+        lines.append(f"——— {_L('PRIORITÉS', 'PRIORITIES')} ———")
+        prio = priorites()
+        lines += [f"{k} : {v:.0%}" for k, v in prio.items()] or [NA]
+        lines.append("")
+        lines.append(f"——— {_L('ÉQUIPEMENTS', 'EQUIPMENT')} ———")
+        for lbl, L in equipements().items():
             lines.append(f"- {lbl} :")
-            lines.extend([f"    • {s}" for s in L] if L else ["    —"])
-
-        lines += [
-            "",
-            "——— PIÈCES JOINTES ———",
-            f"Élec. : {_nm(facture_elec)}",
-            f"Combust. : {_nm(facture_comb)}",
-            f"Autres : {_nm(facture_aut)}",
-            f"Plans : {_nm(plans)}",
-            "",
-            "Cordialement,\nSoteck",
-        ]
+            lines.extend([f"    • {x}" for x in L] if L else ["    —"])
+        lines += ["", f"——— {_L('PIÈCES JOINTES', 'ATTACHMENTS')} ———"]
+        lines += [f"{lbl} : {', '.join(n) or '—'}" for lbl, n in noms_fichiers().items()]
+        lines += ["", _L("Cordialement,", "Best regards,"), "Soteck Clauger"]
 
         resume = "\n".join(lines)
         fname = f"AuditFlash_{_slug(sn)}_{_slug(cn)}.pdf"
 
         try:
             pwd  = str(st.secrets["email_password"]).strip()
-            dest = ["mbencharif@soteck.com", "pdelorme@soteck.com"]
+            dest = _destinataires()
 
             msg = EmailMessage()
             msg["Subject"] = (
@@ -1578,35 +1699,19 @@ if st.button(
             msg["From"] = "Audit Flash <auditflash@soteck.com>"
             msg["To"] = ", ".join(dest)
 
-            def _vm(x):
-                return isinstance(x, str) and re.match(r"[^@]+@[^@]+\.[^@]+", x.strip())
-
-            cc = [a for a in [re_m, ee_m] if _vm(a) and a not in dest]
+            cc = [a for a in dict.fromkeys([re_m, ee_m]) if _email_ok(a) and a not in dest]
             if cc:
                 msg["Cc"] = ", ".join(cc)
 
-            if _vm(re_m):
+            if _email_ok(re_m):
                 msg["Reply-To"] = re_m
 
             msg.set_content(resume)
-            msg.add_attachment(
-                pdf_b,
-                maintype="application",
-                subtype="pdf",
-                filename=fname
-            )
+            msg.add_attachment(pdf_b, maintype="application", subtype="pdf", filename=fname)
 
-            for grp in [facture_elec, facture_comb, facture_aut, plans]:
-                for f in (grp or []):
-                    try:
-                        msg.add_attachment(
-                            f.getvalue(),
-                            maintype="application",
-                            subtype="octet-stream",
-                            filename=f.name
-                        )
-                    except Exception:
-                        pass
+            pj, manquants = pieces_jointes()
+            for nom, data in pj:
+                msg.add_attachment(data, maintype="application", subtype="pdf", filename=nom)
 
             with smtplib.SMTP("mail.smtp2go.com", 587) as srv:
                 srv.ehlo()
@@ -1617,16 +1722,25 @@ if st.button(
 
             st.session_state.email_deja_envoye = True
             st.success(t["ok_envoi"])
+            if manquants:
+                st.warning(_L("Fichiers non joints (introuvables) : ", "Files not attached (not found): ")
+                           + ", ".join(manquants))
+            if SUPABASE_OK:
+                try:
+                    st.session_state["_statut"] = "soumis"
+                    sb.table("forms").update({"status": "soumis"}).eq("form_id", form_id).execute()
+                except Exception:
+                    pass
 
         except smtplib.SMTPAuthenticationError as e:
             st.error(f"Auth SMTP refusée ({e.smtp_code}) : {e.smtp_error}")
 
         except Exception as e:
-            st.error(f"Erreur envoi : {e}")
+            st.error(_L(f"Erreur envoi : {e}", f"Sending error: {e}"))
 
         finally:
             st.session_state.email_en_cours = False
- 
+
 
 # ─────────────────────────────────────────────
 # AUTOSAVE
