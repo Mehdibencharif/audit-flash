@@ -832,6 +832,8 @@ def _groq_key():
         pass
     return str(key).strip().strip('"').strip("'") if key else None
 
+GROQ_MODEL_DEFAUT = "openai/gpt-oss-20b"
+
 def groq_chat(question, lang_q="fr"):
     q = (question or "").strip()
     if not q: return "Aucune question fournie."
@@ -841,17 +843,33 @@ def groq_chat(question, lang_q="fr"):
         "Tu es un assistant concis en efficacité énergétique industrielle. "
         f"Réponds en {'français' if lang_q=='fr' else 'English'}. Sois bref et précis."
     )
+    # llama-3.1-8b-instant a été arrêté par Groq le 16/08/2026.
+    # Modèle configurable via le secret GROQ_MODEL.
+    try:
+        model = st.secrets.get("GROQ_MODEL", "") or GROQ_MODEL_DEFAUT
+    except Exception:
+        model = GROQ_MODEL_DEFAUT
     try:
         r = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"model":"llama-3.1-8b-instant",
+            json={"model": model,
                   "messages":[{"role":"system","content":sys_msg},{"role":"user","content":q}],
-                  "temperature":0.2,"max_tokens":400},
+                  "temperature":0.2,
+                  # gpt-oss est un modèle « à raisonnement » : on limite la réflexion
+                  # et on laisse assez de jetons pour que la réponse ne soit pas vide.
+                  "reasoning_effort":"low",
+                  "max_completion_tokens":1500},
             timeout=45
         )
-        if r.status_code != 200: return f"Erreur Groq ({r.status_code})"
-        return (r.json()["choices"][0]["message"]["content"] or "").strip()
+        if r.status_code != 200:
+            try:
+                detail = r.json().get("error", {}).get("message", "")
+            except Exception:
+                detail = r.text[:200]
+            return f"Erreur Groq ({r.status_code}) : {detail}".strip(" :")
+        rep = (r.json()["choices"][0]["message"].get("content") or "").strip()
+        return rep or "Erreur : réponse vide de l'assistant, réessayez."
     except Exception as e:
         return f"Erreur réseau : {e}"
 

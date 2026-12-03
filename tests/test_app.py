@@ -115,5 +115,21 @@ check("facture 2025.pdf" in noms and any(n.startswith("AuditFlash_") for n in no
 check(m["Cc"] == "client@exemple.com", "client en copie")
 check(fake.DB[FID].get("status") == "soumis", "statut 'soumis' enregistré")
 
+
+# 9. Assistant IA : nouveau modèle Groq + réponse affichée
+import requests
+APPELS = []
+class _Rep:
+    status_code = 200
+    def json(s): return {"choices": [{"message": {"content": "Un VFD est un variateur de vitesse."}}]}
+def _post(url, headers=None, json=None, timeout=None):
+    APPELS.append(json); return _Rep()
+requests.post = _post
+at5 = new(); at5.secrets["GROQ_API_KEY"] = "gsk_test"; at5.run()
+at5.text_area(key="chatbot_input").input("C'est quoi un VFD ?").run()
+at5.button(key="btn_send").click().run()
+check(APPELS and APPELS[-1]["model"] == "openai/gpt-oss-20b", "assistant : modèle Groq actuel utilisé")
+check(any("variateur de vitesse" in m.value for m in at5.markdown), "assistant : réponse affichée")
+
 print("\nRÉSULTAT:", "TOUT OK" if ok else "ÉCHECS")
 sys.exit(0 if ok else 1)
